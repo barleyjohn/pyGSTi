@@ -16,9 +16,14 @@ import itertools as _itertools
 import warnings as _warnings
 
 import numpy as _np
+import scipy.linalg as _la
 
 from pygsti.baseobjs import basisconstructors as _bc
 from pygsti.tools import matrixtools as _mt
+
+from typing import Union
+
+TransformMxPair = tuple[_np.ndarray, Union[_np.ndarray, _mt.IdentityOperator]]
 
 # Tolerace for matrix_rank when finding rank of a *normalized* projection
 # matrix.  This is a legitimate tolerace since a normalized projection matrix
@@ -105,7 +110,7 @@ class ExplicitOpModelCalc(object):
         """
         return ExplicitOpModelCalc(self.dim, self.preps, self.operations, self.effects, self.Np, self.interposer)
 
-    def frobeniusdist(self, other_calc, transform_mx=None,
+    def frobeniusdist(self, other_calc, transform_mx: Union[None, _np.ndarray, TransformMxPair]=None,
                       item_weights=None, normalize=True):
         """
         Compute the weighted frobenius norm of the difference between this calc object and `other_calc`.
@@ -120,12 +125,17 @@ class ExplicitOpModelCalc(object):
         other_calc : ForwardSimulator
             the other gate calculator to difference against.
 
-        transform_mx : numpy array, optional
-            if not None, transform this model by
-            G => inv(transform_mx) * G * transform_mx, for each operation matrix G
-            (and similar for rho and E vectors) before taking the difference.
-            This transformation is applied only for the difference and does
-            not alter the values stored in this model.
+        transform_mx : numpy array or tuple, optional
+            If transform_mx is a numpy array, then for each operation matrix
+            G we implicitly consider the transformed quantity
+                G => inv(transform_mx) * G * transform_mx
+            Similar transformations are applied for effect vectors.
+            This transformation is applied only for the difference and does not
+            alter the values stored in this model.
+
+            If transform_mx is a tuple, then its first entry should be a numpy ndarray
+            that will be interpreted as transform_mx in the usual sense, and its second
+            entry will be syntactically substituted for inv(transform_mx).
 
         item_weights : dict, optional
             Dictionary of weighting factors for individual gates and spam
@@ -146,51 +156,37 @@ class ExplicitOpModelCalc(object):
         -------
         float
         """
-        d = 0; T = transform_mx
+        if transform_mx is None:
+            P, invP = None, None
+            # ^ It would be equivalent to use P = invP = _mt.IdentityOperator()
+        elif isinstance(transform_mx, _np.ndarray):
+            P = transform_mx
+            invP = _np.linalg.pinv(P)
+        else:
+            P, invP = transform_mx
+            assert _mt.is_operatorlike(P)
+            assert _mt.is_operatorlike(invP)
+
+        d = 0.0
         nSummands = 0.0
         if item_weights is None: item_weights = {}
         opWeight = item_weights.get('gates', 1.0)
         spamWeight = item_weights.get('spam', 1.0)
 
-        if T is not None:
-            Ti = _np.linalg.inv(T)  # TODO: generalize inverse op (call T.inverse() if T were a "transform" object?)
-            for opLabel, gate in self.operations.items():
-                wt = item_weights.get(opLabel, opWeight)
-                d += wt * gate.frobeniusdist_squared(
-                    other_calc.operations[opLabel], T, Ti)
-                nSummands += wt * (gate.dim)**2
+        for opLabel, gate in self.operations.items():
+            wt = item_weights.get(opLabel, opWeight)
+            d += wt * gate.frobeniusdist_squared(other_calc.operations[opLabel], P, invP)
+            nSummands += wt * (gate.dim)**2
 
-            for lbl, rhoV in self.preps.items():
-                wt = item_weights.get(lbl, spamWeight)
-                d += wt * rhoV.frobeniusdist_squared(other_calc.preps[lbl], T, Ti)
-                nSummands += wt * rhoV.dim
+        for lbl, rhoV in self.preps.items():
+            wt = item_weights.get(lbl, spamWeight)
+            d += wt * rhoV.frobeniusdist_squared(other_calc.preps[lbl], P, invP)
+            nSummands += wt * rhoV.dim
 
-            for lbl, Evec in self.effects.items():
-                wt = item_weights.get(lbl, spamWeight)
-                d += wt * Evec.frobeniusdist_squared(other_calc.effects[lbl], T, Ti)
-                nSummands += wt * Evec.dim
-
-        else:
-            for opLabel, gate in self.operations.items():
-                wt = item_weights.get(opLabel, opWeight)
-                d += wt * gate.frobeniusdist_squared(other_calc.operations[opLabel])
-                nSummands += wt * (gate.dim)**2
-
-            for lbl, rhoV in self.preps.items():
-                wt = item_weights.get(lbl, spamWeight)
-                d += wt * rhoV.frobeniusdist_squared(other_calc.preps[lbl])
-                nSummands += wt * rhoV.dim
-
-            for lbl, Evec in self.effects.items():
-                wt = item_weights.get(lbl, spamWeight)
-                d += wt * Evec.frobeniusdist_squared(other_calc.effects[lbl])
-                nSummands += wt * Evec.dim
-
-        #Temporary: check that this function can be computed by
-        # calling residuals - replace with this later.
-        resids, chk_nSummands = self.residuals(other_calc, transform_mx, item_weights)
-        assert(_np.isclose(_np.sum(resids**2), d))
-        assert(_np.isclose(chk_nSummands, nSummands))
+        for lbl, Evec in self.effects.items():
+            wt = item_weights.get(lbl, spamWeight)
+            d += wt * Evec.frobeniusdist_squared(other_calc.effects[lbl], P, invP)
+            nSummands += wt * Evec.dim
 
         if normalize and nSummands > 0:
             return _np.sqrt(d / nSummands)
@@ -241,47 +237,30 @@ class ExplicitOpModelCalc(object):
         sqrt_itemWeights = {k: _np.sqrt(v) for k, v in item_weights.items()}
         opWeight = sqrt_itemWeights.get('gates', 1.0)
         spamWeight = sqrt_itemWeights.get('spam', 1.0)
+        Ti = None if T is None else _np.linalg.pinv(T)
+        # ^ TODO: generalize inverse op (call T.inverse() if T were a "transform" object?)
 
-        if T is not None:
-            Ti = _np.linalg.inv(T)  # TODO: generalize inverse op (call T.inverse() if T were a "transform" object?)
-            for opLabel, gate in self.operations.items():
-                wt = sqrt_itemWeights.get(opLabel, opWeight)
-                resids.append(
-                    wt * gate.residuals(
-                        other_calc.operations[opLabel], T, Ti))
-                nSummands += wt**2 * (gate.dim)**2
+        for opLabel, gate in self.operations.items():
+            wt = sqrt_itemWeights.get(opLabel, opWeight)
+            other_gate = other_calc.operations[opLabel]
+            resid =  wt * gate.residuals(other_gate, T, Ti)
+            resids.append(resid)
+            nSummands += wt**2 * (gate.dim)**2
 
-            for lbl, rhoV in self.preps.items():
-                wt = sqrt_itemWeights.get(lbl, spamWeight)
-                resids.append(
-                    wt * rhoV.residuals(other_calc.preps[lbl], T, Ti))
-                nSummands += wt**2 * rhoV.dim
+        for lbl, rhoV in self.preps.items():
+            wt = sqrt_itemWeights.get(lbl, spamWeight)
+            other_prep = other_calc.preps[lbl]
+            resid = wt * rhoV.residuals(other_prep, T, Ti)
+            resids.append(resid)
+            nSummands += wt**2 * rhoV.dim
 
-            for lbl, Evec in self.effects.items():
-                wt = sqrt_itemWeights.get(lbl, spamWeight)
-                resids.append(
-                    wt * Evec.residuals(other_calc.effects[lbl], T, Ti))
+        for lbl, Evec in self.effects.items():
+            wt = sqrt_itemWeights.get(lbl, spamWeight)
+            other_effect = other_calc.effects[lbl]
+            resid = wt * Evec.residuals(other_effect, T, Ti)
+            resids.append(resid)
 
-                nSummands += wt**2 * Evec.dim
-
-        else:
-            for opLabel, gate in self.operations.items():
-                wt = sqrt_itemWeights.get(opLabel, opWeight)
-                resids.append(
-                    wt * gate.residuals(other_calc.operations[opLabel]))
-                nSummands += wt**2 * (gate.dim)**2
-
-            for lbl, rhoV in self.preps.items():
-                wt = sqrt_itemWeights.get(lbl, spamWeight)
-                resids.append(
-                    wt * rhoV.residuals(other_calc.preps[lbl]))
-                nSummands += wt**2 * rhoV.dim
-
-            for lbl, Evec in self.effects.items():
-                wt = sqrt_itemWeights.get(lbl, spamWeight)
-                resids.append(
-                    wt * Evec.residuals(other_calc.effects[lbl]))
-                nSummands += wt**2 * Evec.dim
+            nSummands += wt**2 * Evec.dim
 
         resids = [r.ravel() for r in resids]
         resids = _np.concatenate(resids)
@@ -609,19 +588,23 @@ class ExplicitOpModelCalc(object):
         else:
             orthog_to = gauge_space
 
-        #OLD: nongauge_space = _mt.nullspace(orthog_to.T) #cols are non-gauge directions
-        nongauge_space = _mt.nullspace_qr(orthog_to.T)  # cols are non-gauge directions
-        # print("DB: nullspace of gen_dG (shape = %s, rank=%d) = %s" \
-        #       % (str(gen_dG.shape),_np.linalg.matrix_rank(gen_dG),str(gen_ndG.shape)))
+        u,s,_ = _la.svd(orthog_to, full_matrices=True, compute_uv=True)
+        TOL = 1e-7
+        numerical_rank = _np.count_nonzero(s >= TOL*s[0])
+        gauge_space    = u[:, :numerical_rank]
+        nongauge_space = u[:, numerical_rank:] 
 
-        #REMOVE
-        ## reduce gen_dG if it doesn't have full rank
-        #u, s, vh = _np.linalg.svd(gen_dG, full_matrices=False)
-        #rank = _np.count_nonzero(s > P_RANK_TOL)
-        #if rank < gen_dG.shape[1]:
-        #    gen_dG = u[:, 0:rank]
+        """NOTE: our use of SVD above.
 
-        assert(nongauge_space.shape[0] == gauge_space.shape[0] == nongauge_space.shape[1] + gauge_space.shape[1])
+        We used to use nullspace_qr instead of SVD, and we used to have a dimension check
+        at the end of this function to ensure that the span of gauge and non-gauge space
+        gave us the full space in which these subspaces lived.
+
+        We switched to SVD because, if item_weights are not None, it's possible that the
+        `metric` matrix is singular, which causes orthog_to to be rank-deficient (i.e.,
+        neither its rows nor its columns are linearly independent). 
+        """
+
         return nongauge_space, gauge_space
 
     #UNUSED - just used for checking understanding of where the nonzero logL Hessian on gauge space comes from.
