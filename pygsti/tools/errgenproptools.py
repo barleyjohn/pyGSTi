@@ -9,7 +9,7 @@ Tools for the propagation of error generators through circuits.
 # in compliance with the License.  You may obtain a copy of the License at
 # http://www.apache.org/licenses/LICENSE-2.0 or in the LICENSE file in the root pyGSTi directory.
 #***************************************************************************************************
-
+from __future__ import annotations
 import warnings
 try:
     import stim
@@ -20,17 +20,19 @@ except ImportError:
     warnings.warn(msg)
 
 import numpy as _np
-from pygsti.baseobjs.errorgenlabel import GlobalElementaryErrorgenLabel as _GEEL, LocalElementaryErrorgenLabel as _LEEL
+from pygsti.baseobjs.errorgenlabel import GlobalElementaryErrorgenLabel as _GEEL, LocalElementaryErrorgenLabel as _LEEL, ElementaryErrorgenLabel as _EEL
 from pygsti.baseobjs import QubitSpace as _QubitSpace
 from pygsti.baseobjs.basis import BuiltinBasis as _BuiltinBasis
 from pygsti.baseobjs.errorgenbasis import CompleteElementaryErrorgenBasis as _CompleteElementaryErrorgenBasis, ExplicitElementaryErrorgenBasis as _ExplicitElementaryErrorgenBasis
 from pygsti.errorgenpropagation.localstimerrorgen import LocalStimErrorgenLabel as _LSE
+import pygsti.errorgenpropagation.errorpropagator as _epropagator
 from pygsti.modelmembers.operations import LindbladErrorgen as _LinbladErrorgen
 from pygsti.circuits import Circuit as _Circuit
 from pygsti.tools.optools import create_elementary_errorgen_nqudit, state_to_dmvec
 from functools import reduce
 from itertools import chain, product
 from math import factorial
+from typing import Literal
 
 def errgen_coeff_label_to_stim_pauli_strs(err_gen_coeff_label, num_qubits):
     """
@@ -458,6 +460,259 @@ def bch_approximation(errgen_layer_1, errgen_layer_2, bch_order=1, truncation_th
     #Future: Possibly do one last truncation pass in case any of the different order cancel out when aggregated?
 
     return new_errorgen_layer_dict
+
+def magnus_expansion(errorgen_layers: list[dict[_LSE, float]], magnus_order: Literal[1,2,3] = 1, 
+                     truncation_threshold: float = 1e-14) -> dict[_LSE, float]:
+    """
+    Function for computing the nth-order magnus expansion for a set of error generator layers.
+    Please see https://arxiv.org/abs/0810.5488 or https://en.wikipedia.org/wiki/Magnus_expansion
+    for more information on this approximation.
+
+    Parameters
+    ----------
+    errorgen_layers : list of dicts
+        List of dictionaries of the error generator coefficients and rates for a circuit layer. 
+        The error generator coefficients are represented using LocalStimErrorgenLabel.
+
+    errorgen_transform_maps : dict
+        Map giving the relationship between input error generators and their final
+        value following propagation through the circuit. Needed to track any sign updates
+        for terms with zero mean but nontrivial covariance.
+
+    cov_func : 
+        A function which maps tuples of elementary error generator labels at multiple times to
+        a scalar quantity corresponding to the value of the covariance for that pair.
+    
+    magnus_order : int, optional (default 1)
+        Order of the magnus expansion to apply. Currently supports up to third order.
+    
+    truncation_threshold : float, optional (default 1e-14)
+        Threshold for which any error generators with magnitudes below this value
+        are truncated.
+        
+    Returns
+    -------
+    magnus_expansion_dict : dict
+        A dictionary with the same general structure as those in `errorgen_layers`, but with the
+        rates combined according to the selected order of the magnus expansion.
+    """
+
+    new_errorgen_layer = []
+
+    for curr_order in range(magnus_order):
+        #first-order magnus terms:
+        #\sum_{t1} A_{t1}
+        if curr_order == 0:
+            #Get a combined set of error generator coefficient labels for the list of dictionaries.
+            current_combined_coeff_lbls = {key: None for key in chain(*errorgen_layers)}            
+
+            first_order_dict = dict()
+            #loop through the combined set of coefficient labels and add them to the new dictionary for the current BCH
+            #approximation order. If present in both we sum the rates.
+            for coeff_lbl in current_combined_coeff_lbls:
+                #only add to the first order dictionary if the coefficient exceeds the truncation threshold.
+                first_order_rate = sum([errgen_layer.get(coeff_lbl, 0) for errgen_layer in errorgen_layers])  
+                if abs(first_order_rate) > truncation_threshold:
+                    first_order_dict[coeff_lbl] = first_order_rate
+            
+            #allow short circuiting to avoid an expensive bunch of recombination logic when only using first order BCH
+            #which will likely be a common use case.
+            if magnus_order==1:
+                return first_order_dict
+            new_errorgen_layer.append(first_order_dict)
+        
+        #second-order magnus terms:
+        #(1/2)\sum_{t1=1}^n \sum_{t2=1}^{t1-1} [A(t1), A(t2)]
+        elif curr_order == 1:
+            #construct a list of all of the pairs of error generator layers we need the
+            #commutators for.
+            errorgen_pairs = []
+            for i in range(len(errorgen_layers)):
+                for j in range(i):
+                    errorgen_pairs.append((errorgen_layers[i], errorgen_layers[j]))
+            
+            #precompute an identity string for comparisons in commutator calculations.
+            if errorgen_layers:
+                for layer in errorgen_layers:
+                    if layer:
+                        identity = stim.PauliString('I'*len(next(iter(layer)).basis_element_labels[0]))
+                        break
+            
+            #compute second-order BCH correction for each pair of error generators in the
+            #errorgen_pairs list.
+            commuted_errgen_list = []
+            for errorgen_pair in errorgen_pairs:
+                for error1, error1_val in errorgen_pair[0].items():
+                    for error2, error2_val in errorgen_pair[1].items():
+                        #get the list of error generator labels
+                        weight = .5*error1_val*error2_val
+                        #avoid computing commutators which will be effectively zero.
+                        if abs(weight) < truncation_threshold:
+                            continue
+                        commuted_errgen_sublist = error_generator_commutator(error1, error2, 
+                                                                            weight= weight, identity=identity)
+                        commuted_errgen_list.extend(commuted_errgen_sublist)
+            #loop through all of the elements of commuted_errorgen_list and instantiate a dictionary with the requisite keys.
+            second_order_comm_dict = {error_tuple[0]: 0 for error_tuple in commuted_errgen_list}
+
+            #Add all of these error generators to the working dictionary of updated error generators and weights.
+            #There may be duplicates, which should be summed together.
+            for error_tuple in commuted_errgen_list:
+                second_order_comm_dict[error_tuple[0]] += error_tuple[1]
+            #truncate any terms which are below the truncation threshold following
+            #aggregation.
+            second_order_comm_dict = {key: val for key, val in second_order_comm_dict.items() if abs(val)>truncation_threshold}
+
+            new_errorgen_layer.append(second_order_comm_dict)
+
+        #third order magnus terms
+        #(1/6)*\sum_{t1=1}^{n} \sum_{t2=1}^{t1} \sum_{t3=1}^{t2} ( [A(t1), [A(t2), A(t3)]] - [A(t3), [A(t1), A(t2)]] )
+        # -> (1/6)*\sum_{t1=1}^{n} \sum_{t2=1}^{t1} \sum_{t3=1}^{t2} [A(t1), [A(t2), A(t3)]]  
+        #   -(1/6)*\sum_{t1=1}^{n} \sum_{t2=1}^{t1} \sum_{t3=1}^{t2} [A(t3), [A(t1), A(t2)]]
+        #First term is zero when t2=t3, so last sum upper bound can be set to t2-1
+        #Second term is zero when t1=t2, so second sum upperbound can be set to t1-1.
+        #We've already computed the commutator [A(t1), A(t2)] in the second term (up to a factor of 1/2) and can reuse that here. 
+        elif curr_order == 2:
+            commuted_errgen_list_1 = []
+            commuted_errgen_list_2 = []
+
+            #(1/6) \sum_{t1=1}^{n} \sum_{t2=1}^{t1} \sum_{t3=1}^{t2} [A(t1), [A(t2), A(t3)]] #use linearity
+            #-> (1/6) \sum_{t1=1}^{n} [A(t1), \sum_{t2=1}^{t1} \sum_{t3=1}^{t2} [A(t2), A(t3)]]
+            #when t1=t2 we pick up an extra factor of 1/2 from boundary effect in the discretization of the time-ordered integral.
+
+            #this is a version of the running sum without the extra 1/2 from boundaries, in the time-ordered integral which is what will get propagated
+            #forward through the computation.
+            running_23_commutator_sum = {} 
+            for i in range(len(errorgen_layers)): #t1
+                new_23_commutator_terms = []
+                j=i #new t2 value, can remove this and just replace j with i, keeping temporatily for clarity.
+                for k in range(j): #t3
+                    new_23_commutator_terms.extend(_error_generator_layer_pairwise_commutator(errorgen_layers[j], errorgen_layers[k], 
+                                                                                              addl_weight=(1/12), 
+                                                                                              identity=identity, 
+                                                                                              truncation_threshold=truncation_threshold))
+                #with the way terms are being accumulated it is always the case at this point that j=i, so we need the extra
+                #factor of 1/2 on the new terms for the computation of the outer commutator with A(t1) with running_23_sum, 
+                #but for future iterations we want to adjust the weights we added to undo this factor of 1/2 for later iterations.
+                
+                #loop through all of the elements of new_23_commutator_terms and instantiate any new keys in running_23_commutator_sum
+                for error_tuple in new_23_commutator_terms:
+                    if error_tuple[0] not in running_23_commutator_sum:
+                        running_23_commutator_sum[error_tuple[0]] = 0
+
+                #Now that keys are instantiated add all of these error generators to the working dictionary of updated error generators and weights.
+                #There may be duplicates, which should be summed together.
+                for error_tuple in new_23_commutator_terms:
+                    running_23_commutator_sum[error_tuple[0]] += error_tuple[1]
+                #truncate any terms which are below the truncation threshold following aggregation. 
+                curr_iter_23_commutator_sum = {key: val for key, val in running_23_commutator_sum.items() if abs(val)>truncation_threshold}
+                
+                #and finally compute the commutator of the running sum with the t1 error generator layer
+                commuted_errgen_list_1.extend(_error_generator_layer_pairwise_commutator(errorgen_layers[i], curr_iter_23_commutator_sum, 
+                                                                                         identity=identity, 
+                                                                                         truncation_threshold=truncation_threshold))
+                #adjust the weights in running_23_commutator_sum to double to contribution added earlier bringing the weight from the Magnus expansion up to 1/6 for
+                #future iterations.
+                for error_tuple in new_23_commutator_terms:
+                    running_23_commutator_sum[error_tuple[0]] += error_tuple[1]
+                #truncate any terms which are below the truncation threshold following aggregation. 
+                running_23_commutator_sum = {key: val for key, val in running_23_commutator_sum.items() if abs(val)>truncation_threshold}
+
+            #TODO: Cache intermediate values for [A(t1), A(t2)] when doing the second-order computation to reuse here.            
+            #-(1/6) \sum_{t1=1}^{n} \sum_{t2=1}^{t1} \sum_{t3=1}^{t2} [A(t3), [A(t1), A(t2)]] 
+            #This sum can be reordered as follows (this was nonobvious to me until I confirmed explicitly)
+            #-(1/6) \sum_{t3=1}^{n-1} \sum_{t2=t3}^{n-1} \sum_{t1=t2+1}^{n} [A(t3), [A(t1), A(t2)]]
+            #-(1/6) \sum_{t3=1}^{n-1} \sum_{t1=t2+1}^{n} [A(t3), \sum_{t2=t3}^{n-1} [A(t1), A(t2)]] #applying linearity
+            #when t3=t2 we pick up an extra factor of 1/2 from the discretization of the time-ordered integral. (see computation of previous term for implementation details).
+            #The inner commutator sum can be accumulated in a running fashion, and this is easiest done if we run over the outer sum index in reverse.            
+            running_12_commutator_sum = {}
+            for k in range(len(errorgen_layers)-2, -1, -1): #t3
+                new_12_commutator_terms = []
+                j=k #new t2 value, can remove this and just replace j with k, keeping temporarily for clarity.
+                for i in range(j+1, len(errorgen_layers)): #t1
+                    new_12_commutator_terms.extend(_error_generator_layer_pairwise_commutator(errorgen_layers[i], errorgen_layers[j], 
+                                                                                              addl_weight=(-1/12), identity=identity, 
+                                                                                              truncation_threshold=truncation_threshold))
+                #loop through all of the elements of new_12_commutator_terms and instantiate any new keys in running_12_commutator_sum
+                for error_tuple in new_12_commutator_terms:
+                    if error_tuple[0] not in running_12_commutator_sum:
+                        running_12_commutator_sum[error_tuple[0]] = 0
+
+                #Now that keys are instantiated add all of these error generators to the working dictionary of updated error generators and weights.
+                #There may be duplicates, which should be summed together.
+                for error_tuple in new_12_commutator_terms:
+                    running_12_commutator_sum[error_tuple[0]] += error_tuple[1]
+                #truncate any terms which are below the truncation threshold following
+                #aggregation.
+                curr_iter_12_commutator_sum = {key: val for key, val in running_12_commutator_sum.items() if abs(val)>truncation_threshold}
+
+                #and finally compute the commutator of the running sum with the t3 error generator layer
+                commuted_errgen_list_2.extend(_error_generator_layer_pairwise_commutator(errorgen_layers[k], curr_iter_12_commutator_sum, 
+                                                                                         identity=identity, 
+                                                                                         truncation_threshold=truncation_threshold))
+                for error_tuple in new_12_commutator_terms:
+                    running_12_commutator_sum[error_tuple[0]] += error_tuple[1]
+                #truncate any terms which are below the truncation threshold following
+                #aggregation.
+                running_12_commutator_sum = {key: val for key, val in running_12_commutator_sum.items() if abs(val)>truncation_threshold}
+
+            #finally combine the contents of commuted_errgen_list_1 and commuted_errgen_list_2 
+            #turn the two new commuted error generator lists into dictionaries.
+            #loop through all of the elements of commuted_errorgen_list and instantiate a dictionary with the requisite keys.
+            third_order_comm_dict_1 = {error_tuple[0]:0 for error_tuple in commuted_errgen_list_1}
+            third_order_comm_dict_2 = {error_tuple[0]:0 for error_tuple in commuted_errgen_list_2}
+            
+            #Add all of these error generators to the working dictionary of updated error generators and weights.
+            #There may be duplicates, which should be summed together.
+            for error_tuple in commuted_errgen_list_1:
+                third_order_comm_dict_1[error_tuple[0]] += error_tuple[1]
+            for error_tuple in commuted_errgen_list_2:
+                third_order_comm_dict_2[error_tuple[0]] += error_tuple[1]
+            
+            #finally sum these two dictionaries, keeping only terms which are greater than the threshold.
+            third_order_comm_dict = dict()
+            current_combined_coeff_lbls = {key: None for key in chain(third_order_comm_dict_1, third_order_comm_dict_2)}
+            for lbl in current_combined_coeff_lbls:
+                third_order_rate = third_order_comm_dict_1.get(lbl, 0) + third_order_comm_dict_2.get(lbl, 0)
+                if abs(third_order_rate) > truncation_threshold:
+                    third_order_comm_dict[lbl] = third_order_rate
+            new_errorgen_layer.append(third_order_comm_dict)
+
+        else: 
+            raise NotImplementedError("Magnus expansions beyond third order are not implemented yet.")
+
+    #Finally accumulate all of the dictionaries in new_errorgen_layer into a single one, summing overlapping terms.   
+    errorgen_labels_by_order = [{key: None for key in order_dict} for order_dict in new_errorgen_layer]
+    complete_errorgen_labels = errorgen_labels_by_order[0]
+    for order_dict in errorgen_labels_by_order[1:]:
+        complete_errorgen_labels.update(order_dict)
+
+    #initialize a dictionary with requisite keys
+    new_errorgen_layer_dict = {lbl: 0 for lbl in complete_errorgen_labels}
+
+    for order_dict in new_errorgen_layer:
+        for lbl, rate in order_dict.items():
+            new_errorgen_layer_dict[lbl] += rate.real
+
+    #Future: Possibly do one last truncation pass in case any of the different orders cancel out when aggregated?
+    return new_errorgen_layer_dict
+
+#TODO: Refactor a bunch of the code in this module to use this helper function.
+#define a helper function to do a layerwise commutator accumulating all of the pairwise terms into a single list.
+def _error_generator_layer_pairwise_commutator(errorgen_layer_1, errorgen_layer_2, addl_weight=1.0, identity=None, truncation_threshold=1e-14):
+    commuted_errgen_list = []
+    for error1, error1_val in errorgen_layer_1.items():
+        for error2, error2_val in errorgen_layer_2.items():
+            #get the list of error generator labels
+            weight = addl_weight*error1_val*error2_val
+            #avoid computing commutators which will be effectively zero.
+            if abs(weight) < truncation_threshold:
+                continue
+            commuted_errgen_sublist = error_generator_commutator(error1, error2, 
+                                                                weight= weight, identity=identity)
+            commuted_errgen_list.extend(commuted_errgen_sublist)
+    return commuted_errgen_list
+
 
 def error_generator_commutator(errorgen_1, errorgen_2, flip_weight=False, weight=1.0, identity=None):
     """
@@ -6160,6 +6415,82 @@ def stim_pauli_string_less_than(pauli1, pauli2):
     
     return unsigned_pauli1_str < unsigned_pauli2_str
 
+def errorgen_pauli_action(errorgen: _LSE, pauli: stim.PauliString) -> tuple[float, stim.PauliString]:
+    """
+    Apply the specified error generator to a given Pauli operator.
+
+    Parameters
+    ----------
+    errorgen : `LocalStimErrorgenLabel`
+        A label specifying the error generator which should be applied to the specified Pauli operator.
+    
+    pauli : stim.PauliString
+        The pauli operator to apply the error generator to
+    
+    Returns:
+    --------
+    A tuple whose first value is the (generally complex) weight of the resulting pauli operator, and whose second
+    value is the unsigned Pauli operator itself. 
+    
+    If the specified error generator annihilates the given pauli then this instead returns None.
+    """
+    errgen_type = errorgen.errorgen_type
+    basis_element_labels = errorgen.basis_element_labels
+
+    #H_P[A] = -i[P,A]
+    if errgen_type == 'H':
+        ret = com(basis_element_labels[0], pauli)
+        if ret is not None:
+            ret = (_np.real_if_close(-1j*ret[0]).item(), ret[1]) 
+    #S_P[A] = PAP - A
+    elif errgen_type == 'S':
+        #if P and A commute this gives 0. if they anticommute you get -2A.
+        if pauli.commutes(basis_element_labels[0]):
+            ret = None
+        else:
+            ret = (-2, pauli)
+    #C_P,Q[A] = PAQ + QAP - (1/2){{P,Q},A}
+    elif errgen_type == 'C':
+        P = basis_element_labels[0]
+        Q = basis_element_labels[1]
+        if P.commutes(Q):
+            if not P.commutes(pauli) and not Q.commutes(pauli):
+                PA = pauli_product(P, pauli)
+                PAQ = pauli_product(PA[0]*PA[1], Q)
+                ret = (_np.real_if_close(4*PAQ[0]).item(), PAQ[1])
+            else:
+                ret = None
+        else:
+            if P.commutes(pauli) ^ Q.commutes(pauli): #xor
+                PA = pauli_product(P, pauli)
+                PAQ = pauli_product(PA[0]*PA[1], Q)
+                ret = (_np.real_if_close(2*PAQ[0]).item(), PAQ[1])
+            else:
+                ret = None
+    #A_P,Q[A] = i(PAQ - QAP + (1/2){[P,Q],A})
+    elif errgen_type == 'A':
+        P = basis_element_labels[0]
+        Q = basis_element_labels[1]
+        if P.commutes(Q):
+            if P.commutes(pauli) ^ Q.commutes(pauli): #xor
+                PA = pauli_product(P, pauli)
+                PAQ = pauli_product(PA[0]*PA[1], Q)
+                ret = (_np.real_if_close(2*1j*PAQ[0]).item(), PAQ[1])
+            else:
+                ret = None
+        else:
+            if P.commutes(pauli) and Q.commutes(pauli):
+                PA = pauli_product(P, pauli)
+                PAQ = pauli_product(PA[0]*PA[1], Q)
+                ret = (_np.real_if_close(4*1j*PAQ[0]).item(), PAQ[1])
+            else:
+                ret = None
+    else:
+        raise ValueError(f'Unsupported error generator type {errgen_type}.')
+    
+    return ret
+
+
 def errorgen_layer_to_matrix(errorgen_layer, num_qubits, errorgen_matrix_dict=None, sslbls=None):
     """
     Converts an iterable over error generator coefficients and rates into the corresponding
@@ -6526,6 +6857,135 @@ def pairwise_bch_numerical(mat1, mat2, order=1):
         bch_result += (1/360)*(commutator21112 - commutator12212)
         bch_result += (1/120)*(commutator21212 - commutator12112)
     return bch_result
+
+def magnus_numerical(propagated_errorgen_layers: list[dict[_EEL, float]], error_propagator: _epropagator.ErrorGeneratorPropagator, 
+                     magnus_order: Literal[1,2,3] = 1) -> _np.ndarray:
+    """
+    Compute effective error generator layer produced by applying the magnus expansions
+    to the list of input error generator matrices. Note this is primarily intended
+    as part of testing and validation infrastructure.
+
+    Parameters
+    ----------
+    propagated_errorgen_layers : list of dictionaries
+        List of the error generator layers (in circuit ordering) in the form of dictionaries
+        whose keys are elementary error generator labels and whose values are their corresponding
+        rates. These dictionaries are in the format produced by the `ErrorGeneratorPropagator` class's
+        `propagate_errorgens` method.
+
+    error_propagator : `ErrorGeneratorPropagator`
+        An `ErrorGeneratorPropagator` instance to use as part of the Magnus calculation.
+
+    magnus_order : int, optional (default 1)
+        Order of the Magnus expansion to apply (up to 3 is supported currently).
+
+    Returns
+    -------
+    numpy.ndarray
+        A dense numpy array corresponding to the result of Magnus expansion.
+    """
+
+    #Need to build an appropriate basis for getting the error generator matrices.
+    #accumulate the error generator coefficients needed.
+    collected_coeffs = []
+    for layer in propagated_errorgen_layers:
+        for coeff in layer.keys():
+            collected_coeffs.append(coeff.to_local_eel())
+    #only want the unique ones.
+    unique_coeffs = list(set(collected_coeffs))
+    
+    num_qubits = len(error_propagator.model.state_space.qubit_labels)
+    
+    errorgen_basis = _ExplicitElementaryErrorgenBasis(_QubitSpace(num_qubits), unique_coeffs, basis_1q=_BuiltinBasis('PP', 4))
+    
+    #iterate through each of the propagated error generator layers and turn these into dense numpy arrays
+    errorgen_layer_mats = []
+    for layer in propagated_errorgen_layers:
+        errorgen_layer_mats.append(error_propagator.errorgen_layer_dict_to_errorgen(layer, mx_basis='pp'))
+    
+    #initialize a matrix for storing the result of doing magnus.
+    magnus = _np.zeros((4**num_qubits, 4**num_qubits), dtype=_np.complex128)
+    
+    for curr_order in range(magnus_order):
+        #first-order magnus terms:
+        #\sum_{t1} A_{t1}
+        if curr_order == 0:
+            for mat in errorgen_layer_mats:
+                magnus += mat
+        
+        #second-order magnus terms:
+        #(1/2) \sum_{t1=1}^n \sum_{t2=1}^{t2} [A(t1), A(t2)]
+        elif curr_order == 1:
+            errorgen_pairs = []
+            for i in range(len(errorgen_layer_mats)):
+                for j in range(i):
+                    errorgen_pairs.append((errorgen_layer_mats[i], errorgen_layer_mats[j]))
+            for errorgen_pair in errorgen_pairs:
+                magnus += .5*_matrix_commutator(errorgen_pair[0], errorgen_pair[1])
+        
+        #third-order magnus terms:
+        #(1/6) \sum_{t1=1}^{n} \sum_{t2=1}^{t1} \sum_{t3=1}^{t2} ([A(t1), [A(t2),A(t3)]] + [A(t3), [A(t2), A(t1)]])
+        elif curr_order == 2:
+            for i in range(len(errorgen_layer_mats)):
+                for j in range(i+1):
+                    for k in range(j+1):
+                        if i==j:
+                            magnus += (1/12)*_matrix_commutator(errorgen_layer_mats[i], _matrix_commutator(errorgen_layer_mats[j], errorgen_layer_mats[k]))
+                        else:
+                            magnus += (1/6)*_matrix_commutator(errorgen_layer_mats[i], _matrix_commutator(errorgen_layer_mats[j], errorgen_layer_mats[k]))
+                        if j==k:
+                            magnus += (1/12)*_matrix_commutator(errorgen_layer_mats[k], _matrix_commutator(errorgen_layer_mats[j], errorgen_layer_mats[i]))
+                        else:
+                            magnus += (1/6)*_matrix_commutator(errorgen_layer_mats[k], _matrix_commutator(errorgen_layer_mats[j], errorgen_layer_mats[i]))
+        else:
+            raise NotImplementedError('Magnus beyond third order is not currently implemented.')
+        
+    return magnus  
+
+def errorgen_pauli_action_numerical(errorgen: _EEL, pauli: stim.PauliString) -> _np.ndarray:
+    """
+    Apply the specified error generator to a given Pauli operator. This implementation
+    performs the application of the error generator numerically and is primarily
+    intended for use in testing. 
+
+    Parameters
+    ----------
+    errorgen : `ElementaryErrorgenLabel` or numpy.ndarray
+        A label specifying the error generator which should be applied to the specified Pauli operator
+        or else a dense numpy array for the error generator (in the standard basis).
+    
+    pauli : stim.PauliString
+        The pauli operator to apply the error generator to.
+    
+    
+    Returns:
+    --------
+    numpy.ndarray
+        Dense representation of the weighted pauli operator resulting from the application
+        of the specified error generator to the input pauli.
+    """
+
+    #also get the superoperator (in the standard basis) corresponding to the elementary error generator
+    if isinstance(errorgen, _LSE):
+        local_eel = errorgen.to_local_eel()
+    elif isinstance(errorgen, _GEEL):
+        local_eel = _LEEL.cast(errorgen)
+    else:
+        local_eel = errorgen
+    
+    errgen_type = local_eel.errorgen_type
+    basis_element_labels = local_eel.basis_element_labels
+    basis_1q = _BuiltinBasis('PP', 4)
+    errorgen_superop = create_elementary_errorgen_nqudit(errgen_type, basis_element_labels, basis_1q, normalize=False, sparse=False,
+                                                         tensorprod_basis=False)
+
+    pauli_unitary = pauli.to_unitary_matrix(endian='big')
+    pauli_unitary_shape = pauli_unitary.shape
+
+    weighted_pauli = (errorgen_superop@pauli_unitary.ravel()).reshape(pauli_unitary_shape)
+
+    return weighted_pauli
+
 
 def _matrix_commutator(mat1, mat2):
     return mat1@mat2 - mat2@mat1
